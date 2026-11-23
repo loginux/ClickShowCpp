@@ -77,6 +77,55 @@
 
 ---
 
+## 2.04 — 浮标被系统隐藏后不再恢复
+
+### 现象
+
+用一段时间后鼠标位置浮标消失，但主窗体里「显示位置提示浮标」仍是勾选状态；期间经历过
+远程桌面。
+
+### 根因
+
+`HoverWindow::Update` 用一个成员 `visible_` 记录"窗口是否已显示"，并且只在
+`wasVisible == false` 时才给 `SetWindowPos` 带上 `SWP_SHOWWINDOW`：
+
+```cpp
+const bool wasVisible = visible_;
+visible_ = true;
+if (wasVisible) { flags |= SWP_NOZORDER; }        // 不再 SHOWWINDOW
+else          { flags |= SWP_SHOWWINDOW; }
+```
+
+远程桌面会话切换、Win+D、DWM 重置等系统行为会把分层窗口直接隐藏，**但不会通知程序**。
+此时 `visible_` 仍是 `true`，之后每一帧都只调 `UpdateLayeredWindow`（它只更新内容，
+不负责显示），窗口于是永远不再出现 —— 而设置项本身没变，所以界面看起来一切正常。
+
+波纹窗口每帧都显式带 `SWP_SHOWWINDOW`，所以只有浮标会消失，正好对上现象。
+
+### 修复
+
+把"程序以为的可见"换成"系统确认的可见"：
+
+```cpp
+const bool wasVisible = visible_ && IsWindowVisible(window_) != FALSE;
+```
+
+`IsWindowVisible` 每帧一次的开销可以忽略（浮标只在鼠标移动时更新，最高 60 Hz）。
+一旦发现被隐藏，下一帧自动带 `SWP_SHOWWINDOW` 重新显示，并重新设置截图排除。
+
+### 对照验证
+
+用 `SendInput` 移动鼠标让浮标出现，再 `ShowWindow(SW_HIDE)` 模拟"被系统隐藏"：
+
+| 版本 | 隐藏后 | 移动鼠标后 |
+|---|---|---|
+| 修复前 | 不可见 | **仍然不可见**（FAIL） |
+| 修复后 | 不可见 | **恢复可见**（PASS） |
+
+脚本：`build/verify_hover_recover.py`（临时隐藏 `ClickShowHoverWindow`，再移动鼠标观察）。
+
+---
+
 ## 2.03 — 补回重置入口、计数校验与远程接管自愈
 
 外部审核报告针对 `f9a7c05`（2.00）提了一批问题，逐条核对当前代码后处理如下。
