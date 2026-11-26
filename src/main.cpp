@@ -695,13 +695,40 @@ std::wstring HeatKeyLabel(const HeatKey& key) {
 
 // Gamma-compressed blue: ratio^(1/gamma) keeps the long tail visible instead
 // of letting the single hottest key saturate the whole scale.
+// Soft green -> yellow -> orange heat ramp (low saturation, easy on the eyes).
+// Untouched keys keep the light neutral colour so the board still reads as a
+// keyboard rather than a block of colour.
 COLORREF HeatColor(double ratio) {
-    const double weight = std::pow(ratio, 0.5);
-    const int base = 246;
-    const int r = static_cast<int>(base + (30 - base) * weight);
-    const int g = static_cast<int>(base + (120 - base) * weight);
-    const int b = static_cast<int>(base + (220 - base) * weight);
-    return RGB(r, g, b);
+    if (ratio <= 0.0) {
+        return RGB(246, 246, 246);
+    }
+    struct Stop {
+        double at;
+        int r, g, b;
+    };
+    static constexpr Stop kStops[] = {
+        {0.00, 169, 208, 142},  // A9D08E soft green
+        {0.22, 217, 225, 160},  // D9E1A0 yellow-green
+        {0.45, 255, 217, 102},  // FFD966 warm yellow
+        {0.68, 244, 177, 131},  // F4B183 light orange
+        {0.86, 237, 125, 49},   // ED7D31 orange
+        {1.00, 197, 90, 17},    // C55A11 deep orange
+    };
+    const double weight = std::pow(std::min(1.0, ratio), 0.45);
+    for (size_t i = 1; i < std::size(kStops); ++i) {
+        if (weight > kStops[i].at) {
+            continue;
+        }
+        const Stop& lo = kStops[i - 1];
+        const Stop& hi = kStops[i];
+        const double span = hi.at - lo.at;
+        const double t = span > 0.0 ? (weight - lo.at) / span : 0.0;
+        return RGB(static_cast<int>(lo.r + (hi.r - lo.r) * t),
+                   static_cast<int>(lo.g + (hi.g - lo.g) * t),
+                   static_cast<int>(lo.b + (hi.b - lo.b) * t));
+    }
+    return RGB(kStops[std::size(kStops) - 1].r, kStops[std::size(kStops) - 1].g,
+               kStops[std::size(kStops) - 1].b);
 }
 
 constexpr int kHeatKeyGap = 3;
@@ -731,9 +758,19 @@ void TrackHeatMax(uint64_t& maxCount, const HeatRow& row) {
 
 // Quantised palette: at most 33 brushes and 4 fonts for the whole process.
 // Creating these per key per paint cost ~100 GDI allocations on every keystroke.
+// Any key that was pressed at all is lifted off index 0, so a rare key never
+// looks untouched next to a heavily used one.
+int HeatIndex(double ratio) {
+    int index = std::clamp(static_cast<int>(std::lround(ratio * 32.0)), 0, 32);
+    if (ratio > 0.0 && index == 0) {
+        index = 1;
+    }
+    return index;
+}
+
 HBRUSH HeatBrush(double ratio) {
     static HBRUSH brushes[33]{};
-    const int index = std::clamp(static_cast<int>(std::lround(ratio * 32.0)), 0, 32);
+    const int index = HeatIndex(ratio);
     if (brushes[index] == nullptr) {
         brushes[index] = CreateSolidBrush(HeatColor(index / 32.0));
     }
@@ -763,7 +800,12 @@ void DrawHeatKey(HDC dc, const HeatKey& key, int x, int y, int keyHeight,
     FillRect(dc, &cell, HeatBrush(ratio));
     FrameRect(dc, &cell, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
 
-    SetTextColor(dc, RGB(30, 30, 30));
+    // The thermal ramp runs into very dark fills, so the label has to flip to
+    // white on those cells or it disappears against its own background.
+    const COLORREF fill = HeatColor(HeatIndex(ratio) / 32.0);
+    const int luma = (GetRValue(fill) * 299 + GetGValue(fill) * 587 +
+                      GetBValue(fill) * 114) / 1000;
+    SetTextColor(dc, luma < 140 ? RGB(255, 255, 255) : RGB(30, 30, 30));
     const std::wstring label = HeatKeyLabel(key);
     RECT labelRect = cell;
     labelRect.bottom = cell.top + height / 2;
