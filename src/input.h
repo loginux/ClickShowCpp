@@ -101,6 +101,11 @@ private:
     // continuously while a key is held) only produces a single count. Reset on
     // Stop() to avoid a stuck "down" flag if a WM_KEYUP is missed.
     bool keyDown_[256]{};
+    // When each key was seen going down. Used to recover when the matching UP
+    // never arrives (a hotkey or a filter driver can swallow it): without this,
+    // that key's down edge would be considered "still held" forever and it
+    // would never count again until the app restarts.
+    ULONGLONG keyDownSince_[256]{};
 
     InputCallbacks callbacks_;
     static ATOM classAtom_;

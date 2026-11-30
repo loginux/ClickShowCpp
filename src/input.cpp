@@ -107,6 +107,9 @@ constexpr LONG kParkedMinTravel = 40;
 // remote-control session ends with the cursor moving; a pointer-locked game
 // does not, so it needs this escape hatch.
 constexpr ULONGLONG kRemoteControlMaxMs = 30000;
+// Auto-repeat gaps are tens of milliseconds; three seconds can only be a lost
+// UP packet, never a held key.
+constexpr ULONGLONG kKeyDownStaleMs = 3000;
 
 }  // namespace
 
@@ -193,6 +196,7 @@ void RawInput::Stop() {
         lastUpTick_[i] = 0;
     }
     std::fill(std::begin(keyDown_), std::end(keyDown_), false);
+    std::fill(std::begin(keyDownSince_), std::end(keyDownSince_), 0ULL);
     hasParkedCursor_ = false;
     parkedCursor_ = POINT{};
     parkedTravelX_ = 0;
@@ -203,6 +207,7 @@ void RawInput::Stop() {
 
 void RawInput::ResetKeyStates() {
     std::fill(std::begin(keyDown_), std::end(keyDown_), false);
+    std::fill(std::begin(keyDownSince_), std::end(keyDownSince_), 0ULL);
 }
 
 LRESULT CALLBACK RawInput::WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -443,8 +448,16 @@ LRESULT RawInput::HandleInput(LPARAM lParam) {
             const BYTE code = PhysicalVirtualKey(
                 vkey, keyboard.MakeCode, keyboard.Flags);
             if (keyDown) {
-                if (!keyDown_[code]) {
+                // A hotkey or a filter driver can swallow the UP packet. If the
+                // key has been "held" for far longer than any auto-repeat gap,
+                // treat this packet as a fresh press instead of a repeat;
+                // otherwise that key would never count again this session.
+                const ULONGLONG now = GetTickCount64();
+                const bool stale = keyDown_[code] &&
+                    now - keyDownSince_[code] > kKeyDownStaleMs;
+                if (!keyDown_[code] || stale) {
                     keyDown_[code] = true;
+                    keyDownSince_[code] = now;
                     callbacks_.onKey(code);
                 }
             } else if (keyUp) {

@@ -13,7 +13,7 @@
 
 ---
 
-## 2.04 — 计数信息页新增按键使用频率排名
+## 2.06 — 计数信息页新增按键使用频率排名
 
 ### 需求
 
@@ -22,7 +22,7 @@
 ### 设计取舍
 
 - **复用热力图的按键表和配色**：`BuildKeyDisplayNames()` 从 `kRowFunction`/`kHeatRows`/`kNumpadRows` 等同一批 `HeatKey` 表构建名称，排名列表与热力图对同一个键的叫法不会分叉。热力图上左右 Shift/Ctrl/Alt/Win 共用一个标签，在排序列表里必须区分，单独覆盖为「左/右」前缀；数字键盘用 `0xE0–0xF0` 保留存储 ID，统一加「小键盘」前缀。未在表内的键码回退为 `VK 0xXX`，不做猜测。
-- **横条长度线性归一化**：长度 = `count / maxCount × 可用宽度`，不使用 `HeatColor` 的 gamma 压缩。gamma 压缩适合给热力图长尾提亮，但用在柱状图上会让第二名看起来接近满格，破坏排序的直观性。颜色仅作名次标识，沿用热力图深橙到浅绿的 10 级色阶。
+- **横条长度线性归一化**：长度 = `count / maxCount × 可用宽度`，不使用 `HeatColor` 的 gamma 压缩。gamma 压缩适合给热力图长尾提亮，但用在柱状图上会让第二名看起来接近满格，破坏排序的直观性。颜色仅作名次标识，色阶方向与 2.05 起的热力图一致（末名次浅绿 → 第一名深橙）。
 - **并列按 vkey 稳定排序**：`std::stable_sort` 只按次数降序，遍历 `vkey` 时天然升序，因此次数相同的键每次打开顺序一致，不会跳动。
 - **不做定时刷新**：计数在主窗口按下边沿更新，排名弹窗在 `WM_PAINT` 时读 `g_keyCounts`，重新激活（`ShowKeyFrequency` 会 `InvalidateRect`）或切换前五/前十都会取到最新值。加定时器会让弹窗空闲时每秒重绘，收益不足以抵消复杂度。
 - **入口放在计数信息弹窗**：顶部按钮行现有「关闭」在 x=714，新按钮放在 x=630，不挤占热力图绘制区（`WM_PAINT` 的 `topGap` 保持不变）。
@@ -37,7 +37,102 @@
 
 - CMake + Ninja（MSVC 19.44）`/W4` 构建通过，无告警；`build.cmd` 等价的 `cl + rc` 直编路径同样通过。
 - `ctest` 1/1 通过（配置兼容性测试未受影响）。
-- 两套 exe 的 `FileVersion` / `ProductVersion` 均为 2.04.0.0。
+- 两套 exe 的 `FileVersion` / `ProductVersion` 的最终合并版本为 2.06.0.0。
+## 2.05 — 热力图换柔和热力配色、按键 UP 丢失自愈
+
+### 1. 键盘热力图改为绿→黄→橙
+
+原来的 `HeatColor` 是从白 (246,246,246) 到蓝 (30,120,220) 的单色渐变，用户觉得不像热力图。
+
+- 改为 6 段色标 + 段内线性插值：`A9D08E`(绿) → `D9E1A0`(黄绿) → `FFD966`(黄)
+  → `F4B183`(浅橙) → `ED7D31`(橙) → `C55A11`(深橙)。
+- 比例仍先过 `pow(ratio, 0.45)`，否则空格键的大数会把其它键全压到最冷一档。
+- 继续按 33 档量化并缓存画刷（`HeatBrush`），避免每帧为 110 个键创建/销毁 GDI 对象。
+- 0 次的键保持浅灰白、不参与着色；只要按过一次就抬到最低热档（`HeatIndex` 里把 0 抬成 1），
+  不会和"从未按过"混在一起。
+- 文字颜色按填充色亮度自动切换（luma < 140 用白字），否则深橙格子里按键字母看不清。
+
+### 2. 按键 UP 丢失导致该键永久不计数
+
+键盘去抖靠「DOWN 越过边沿计数、UP 复位」：
+
+```cpp
+if (keyDown) { if (!keyDown_[code]) { keyDown_[code] = true; onKey(code); } }
+else if (keyUp) { keyDown_[code] = false; }
+```
+
+一旦某个键的 UP 包丢失，`keyDown_[code]` 永远停在 `true`，该键之后每次按下都被当成
+"按住不放的重复"，再也不计数，直到重启程序。
+
+修复：记录每个键的按下时刻 `keyDownSince_[256]`，若按下状态持续超过 **3 秒**
+（远大于任何自动重复间隔）仍未收到 UP，就把当前包当作一次新的按下。
+
+### 3. 调查：被 RegisterHotKey 占用的键无法计数（系统限制）
+
+用户反馈 F6 被自己的 JumpTo 程序注册为全局热键后不再计数。逐项排查：
+
+- F6 的 VK 映射正常（`PhysicalVirtualKey` 走 default 分支返回 0x75）。
+- 计数回调无过滤；数据文件里 F1/F3/F6/F7/F10 均为 0，恰好都是被占用的功能键。
+- 实测对照（`build/verify_f6_vs_hotkey.py`，用 SendInput 发键，F8 作对照）：
+
+| 状态 | F6 | F8 |
+|---|---|---|
+| JumpTo 运行中 | +0 | +1 |
+| JumpTo 停止后 | +1 | +1 |
+
+**结论**：`RegisterHotKey` 在 win32k 输入处理阶段就完成匹配并消费该键，Raw Input
+记录因此不会产生。程序侧无法通过 Raw Input 拿到被热键注册的键；改用
+`WH_KEYBOARD_LL` 也不保证能看到，且会引入钩子超时、杀软误判等风险，故不做。
+建议被占用键的用户把热键改成带修饰符的组合（如 Ctrl+Alt+F6）。
+
+---
+
+## 2.04 — 浮标被系统隐藏后不再恢复
+
+### 现象
+
+用一段时间后鼠标位置浮标消失，但主窗体里「显示位置提示浮标」仍是勾选状态；期间经历过
+远程桌面。
+
+### 根因
+
+`HoverWindow::Update` 用一个成员 `visible_` 记录"窗口是否已显示"，并且只在
+`wasVisible == false` 时才给 `SetWindowPos` 带上 `SWP_SHOWWINDOW`：
+
+```cpp
+const bool wasVisible = visible_;
+visible_ = true;
+if (wasVisible) { flags |= SWP_NOZORDER; }        // 不再 SHOWWINDOW
+else          { flags |= SWP_SHOWWINDOW; }
+```
+
+远程桌面会话切换、Win+D、DWM 重置等系统行为会把分层窗口直接隐藏，**但不会通知程序**。
+此时 `visible_` 仍是 `true`，之后每一帧都只调 `UpdateLayeredWindow`（它只更新内容，
+不负责显示），窗口于是永远不再出现 —— 而设置项本身没变，所以界面看起来一切正常。
+
+波纹窗口每帧都显式带 `SWP_SHOWWINDOW`，所以只有浮标会消失，正好对上现象。
+
+### 修复
+
+把"程序以为的可见"换成"系统确认的可见"：
+
+```cpp
+const bool wasVisible = visible_ && IsWindowVisible(window_) != FALSE;
+```
+
+`IsWindowVisible` 每帧一次的开销可以忽略（浮标只在鼠标移动时更新，最高 60 Hz）。
+一旦发现被隐藏，下一帧自动带 `SWP_SHOWWINDOW` 重新显示，并重新设置截图排除。
+
+### 对照验证
+
+用 `SendInput` 移动鼠标让浮标出现，再 `ShowWindow(SW_HIDE)` 模拟"被系统隐藏"：
+
+| 版本 | 隐藏后 | 移动鼠标后 |
+|---|---|---|
+| 修复前 | 不可见 | **仍然不可见**（FAIL） |
+| 修复后 | 不可见 | **恢复可见**（PASS） |
+
+脚本：`build/verify_hover_recover.py`（临时隐藏 `ClickShowHoverWindow`，再移动鼠标观察）。
 
 ---
 
@@ -104,6 +199,7 @@
 随后 `written < 0` 提前返回，不会用超长长度构造 `wstring`，无越界读。
 
 ---
+
 
 ## 2.03 — 补回重置入口、计数校验与远程接管自愈
 

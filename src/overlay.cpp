@@ -412,7 +412,13 @@ void HoverWindow::Update(POINT point, UINT dpi, int logicalSize, COLORREF color,
     // pptDst to relocate it: the explicit call keeps the frame identical to the
     // previous behaviour, and the cost is tiny next to the GDI+ redraw we just
     // stopped doing. SWP_NOREDRAW is safe because UpdateLayeredWindow paints.
-    const bool wasVisible = visible_;
+    //
+    // Ask the system whether the window is really visible instead of trusting
+    // visible_: an RDP session switch, Win+D or a DWM reset hides a layered
+    // window without telling us. Once that happened the old code never sent
+    // SWP_SHOWWINDOW again, so the dot stayed gone for the rest of the session
+    // while the setting still showed it as enabled.
+    const bool wasVisible = visible_ && IsWindowVisible(window_) != FALSE;
     visible_ = true;
     UINT flags = SWP_NOACTIVATE | SWP_NOREDRAW;
     HWND insertAfter = nullptr;
