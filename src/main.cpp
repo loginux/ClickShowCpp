@@ -700,42 +700,49 @@ std::wstring HeatKeyLabel(const HeatKey& key) {
     return std::wstring(1, static_cast<wchar_t>(key.vkey));
 }
 
-// Gamma-compressed blue: ratio^(1/gamma) keeps the long tail visible instead
-// of letting the single hottest key saturate the whole scale.
 // Soft green -> yellow -> orange heat ramp (low saturation, easy on the eyes).
+// Shared by the heatmap and the frequency bars so there is only one palette.
+struct HeatStop {
+    double at;
+    int r, g, b;
+};
+constexpr HeatStop kHeatStops[] = {
+    {0.00, 169, 208, 142},  // A9D08E soft green
+    {0.22, 217, 225, 160},  // D9E1A0 yellow-green
+    {0.45, 255, 217, 102},  // FFD966 warm yellow
+    {0.68, 244, 177, 131},  // F4B183 light orange
+    {0.86, 237, 125, 49},   // ED7D31 orange
+    {1.00, 197, 90, 17},    // C55A11 deep orange
+};
+
+// Interpolate the ramp at position t in [0,1] (no gamma). The heatmap applies
+// gamma and the "never pressed" white separately; the frequency bars sample
+// this evenly so all ten ranks stay visually distinct.
+COLORREF HeatRampColor(double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    for (size_t i = 1; i < std::size(kHeatStops); ++i) {
+        if (t > kHeatStops[i].at) {
+            continue;
+        }
+        const HeatStop& lo = kHeatStops[i - 1];
+        const HeatStop& hi = kHeatStops[i];
+        const double span = hi.at - lo.at;
+        const double f = span > 0.0 ? (t - lo.at) / span : 0.0;
+        return RGB(static_cast<int>(lo.r + (hi.r - lo.r) * f),
+                   static_cast<int>(lo.g + (hi.g - lo.g) * f),
+                   static_cast<int>(lo.b + (hi.b - lo.b) * f));
+    }
+    const HeatStop& last = kHeatStops[std::size(kHeatStops) - 1];
+    return RGB(last.r, last.g, last.b);
+}
+
 // Untouched keys keep the light neutral colour so the board still reads as a
-// keyboard rather than a block of colour.
+// keyboard rather than a block of colour. Gamma keeps the long tail visible.
 COLORREF HeatColor(double ratio) {
     if (ratio <= 0.0) {
         return RGB(246, 246, 246);
     }
-    struct Stop {
-        double at;
-        int r, g, b;
-    };
-    static constexpr Stop kStops[] = {
-        {0.00, 169, 208, 142},  // A9D08E soft green
-        {0.22, 217, 225, 160},  // D9E1A0 yellow-green
-        {0.45, 255, 217, 102},  // FFD966 warm yellow
-        {0.68, 244, 177, 131},  // F4B183 light orange
-        {0.86, 237, 125, 49},   // ED7D31 orange
-        {1.00, 197, 90, 17},    // C55A11 deep orange
-    };
-    const double weight = std::pow(std::min(1.0, ratio), 0.45);
-    for (size_t i = 1; i < std::size(kStops); ++i) {
-        if (weight > kStops[i].at) {
-            continue;
-        }
-        const Stop& lo = kStops[i - 1];
-        const Stop& hi = kStops[i];
-        const double span = hi.at - lo.at;
-        const double t = span > 0.0 ? (weight - lo.at) / span : 0.0;
-        return RGB(static_cast<int>(lo.r + (hi.r - lo.r) * t),
-                   static_cast<int>(lo.g + (hi.g - lo.g) * t),
-                   static_cast<int>(lo.b + (hi.b - lo.b) * t));
-    }
-    return RGB(kStops[std::size(kStops) - 1].r, kStops[std::size(kStops) - 1].g,
-               kStops[std::size(kStops) - 1].b);
+    return HeatRampColor(std::pow(std::min(1.0, ratio), 0.45));
 }
 
 constexpr int kHeatKeyGap = 3;
@@ -1052,15 +1059,16 @@ std::vector<FrequencyEntry> GetTopFrequencies(int limit) {
     return entries;
 }
 
-// Sample the shared HeatColor ramp so the bars follow the heatmap palette:
-// rank 0 gets the hottest (deep orange) stop, rank 9 the coolest (soft green).
-// No second colour table to keep in sync when the heatmap ramp changes.
+// Sample the shared ramp evenly across [0.12, 1.0]: rank 0 = deep orange,
+// rank 9 = soft green. Skipping the bottom of the ramp avoids the near-white
+// "never pressed" colour, and even spacing keeps adjacent ranks close in hue
+// instead of the gamma-compressed jumps the heatmap uses.
 HBRUSH FrequencyBarBrush(int rank) {
     static HBRUSH brushes[10]{};
     const int index = std::clamp(rank, 0, 9);
     if (brushes[index] == nullptr) {
-        const double ratio = 1.0 - index / 9.0;
-        brushes[index] = CreateSolidBrush(HeatColor(ratio));
+        const double t = 1.0 - 0.88 * index / 9.0;
+        brushes[index] = CreateSolidBrush(HeatRampColor(t));
     }
     return brushes[index];
 }
@@ -1238,8 +1246,19 @@ INT_PTR CALLBACK KeyFrequencyDlgProc(HWND window, UINT message, WPARAM wParam, L
         GetClientRect(window, &client);
         const UINT dpi = clickshow::GetDpiForWindowSafe(window);
         const int margin = MulDiv(12, static_cast<int>(dpi), 96);
-        // Leave room for the radio row at y=8..22 DLU.
-        const int topGap = MulDiv(38, static_cast<int>(dpi), 96);
+        // Start the chart just below the radio controls. Measuring their real
+        // bottom edge avoids a fixed DLU guess: the radio row's pixel height
+        // varies with font/DPI, and an undersized gap let the first bar sit
+        // under the radios (they paint on top as child windows).
+        int topGap = MulDiv(30, static_cast<int>(dpi), 96);
+        if (HWND radio = GetDlgItem(window, IDC_RADIO_TOP5); radio != nullptr) {
+            RECT radioRect{};
+            GetWindowRect(radio, &radioRect);
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&radioRect), 2);
+            const int radioBottom = static_cast<int>(radioRect.bottom - client.top)
+                                    + MulDiv(6, static_cast<int>(dpi), 96);
+            topGap = (std::max)(topGap, radioBottom);
+        }
         const int bottomGap = MulDiv(12, static_cast<int>(dpi), 96);
         RECT chart{client.left + margin, client.top + topGap,
                    client.right - margin, client.bottom - bottomGap};
@@ -1252,13 +1271,19 @@ INT_PTR CALLBACK KeyFrequencyDlgProc(HWND window, UINT message, WPARAM wParam, L
         switch (LOWORD(wParam)) {
         case IDC_RADIO_TOP5:
             g_keyFrequencyLimit = 5;
-            InvalidateRect(window, nullptr, FALSE);
+            CheckDlgButton(window, IDC_RADIO_TOP5, BST_CHECKED);
+            CheckDlgButton(window, IDC_RADIO_TOP10, BST_UNCHECKED);
+            // Erase the old chart first: names/values are drawn with a
+            // transparent background, so a 10->5 switch would otherwise
+            // leave the removed rows ghosted on the client area.
+            InvalidateRect(window, nullptr, TRUE);
             return TRUE;
         case IDC_RADIO_TOP10:
             g_keyFrequencyLimit = 10;
-            InvalidateRect(window, nullptr, FALSE);
+            CheckDlgButton(window, IDC_RADIO_TOP5, BST_UNCHECKED);
+            CheckDlgButton(window, IDC_RADIO_TOP10, BST_CHECKED);
+            InvalidateRect(window, nullptr, TRUE);
             return TRUE;
-        case IDCLOSE:
         case IDCANCEL:
             ShowWindow(window, SW_HIDE);
             return TRUE;
@@ -1284,15 +1309,13 @@ void ShowKeyFrequency() {
     if (g_keyFrequencyWindow != nullptr && IsWindow(g_keyFrequencyWindow)) {
         ShowWindow(g_keyFrequencyWindow, SW_SHOW);
         SetForegroundWindow(g_keyFrequencyWindow);
-        FocusStatsCloseButton(g_keyFrequencyWindow);
-        InvalidateRect(g_keyFrequencyWindow, nullptr, FALSE);
+        InvalidateRect(g_keyFrequencyWindow, nullptr, TRUE);
         return;
     }
     g_keyFrequencyWindow = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(IDD_KEY_FREQUENCY),
                                               nullptr, KeyFrequencyDlgProc, 0);
     if (g_keyFrequencyWindow != nullptr) {
         ShowWindow(g_keyFrequencyWindow, SW_SHOW);
-        FocusStatsCloseButton(g_keyFrequencyWindow);
     }
 }
 
