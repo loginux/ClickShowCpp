@@ -4,6 +4,7 @@
 #define IDD_MAIN                    101
 #define IDI_CLICKSHOW               102
 #define IDD_COUNT_INFO              103
+#define IDD_KEY_FREQUENCY           104
 
 #define IDC_CHK_CIRCLE              1001
 #define IDC_CHK_HOVER               1002
@@ -45,6 +46,9 @@
 #define IDC_TXT_BTN_X1              1063
 #define IDC_TXT_BTN_X2              1064
 #define IDC_LBL_KEYTOTAL            1065
+#define IDC_BTN_KEY_FREQUENCY       1066
+#define IDC_RADIO_TOP5              1067
+#define IDC_RADIO_TOP10             1068
 
 #define IDM_OPEN                    2001
 #define IDM_EXIT                    2002

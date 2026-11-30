@@ -73,6 +73,8 @@ clickshow::CountStore g_counts;
 clickshow::KeyCountStore g_keyCounts;
 clickshow::Overlay g_overlay;
 HWND g_countInfoWindow = nullptr;
+HWND g_keyFrequencyWindow = nullptr;
+int g_keyFrequencyLimit = 5;
 clickshow::RawInput g_rawInput;
 
 struct ButtonState {
@@ -92,6 +94,7 @@ void ScheduleSave();
 void SetControlsFromSettings();
 void CenterWindowOnNearestMonitor(HWND window);
 void SetSafeDefaultButton(HWND window);
+void ShowKeyFrequency();
 void ShowMainWindow();
 void ExitApplication();
 void OnInputButton(clickshow::InputButton button, bool down, POINT point);
@@ -629,6 +632,10 @@ constexpr HeatKey kClusterTop[] = {
 constexpr HeatKey kClusterBottom[] = {
     {VK_DELETE, 1000, L"Del"}, {VK_END, 1000, L"End"}, {VK_NEXT, 1000, L"PgDn"},
 };
+constexpr HeatKey kArrowKeys[] = {
+    {VK_UP, 1000, L"Up"}, {VK_LEFT, 1000, L"Left"},
+    {VK_DOWN, 1000, L"Down"}, {VK_RIGHT, 1000, L"Right"},
+};
 
 // Main block: 5 rows (function row is drawn separately, above). Each row is 15
 // key-units wide; the first key of each row is progressively wider, which gives
@@ -693,42 +700,49 @@ std::wstring HeatKeyLabel(const HeatKey& key) {
     return std::wstring(1, static_cast<wchar_t>(key.vkey));
 }
 
-// Gamma-compressed blue: ratio^(1/gamma) keeps the long tail visible instead
-// of letting the single hottest key saturate the whole scale.
 // Soft green -> yellow -> orange heat ramp (low saturation, easy on the eyes).
+// Shared by the heatmap and the frequency bars so there is only one palette.
+struct HeatStop {
+    double at;
+    int r, g, b;
+};
+constexpr HeatStop kHeatStops[] = {
+    {0.00, 169, 208, 142},  // A9D08E soft green
+    {0.22, 217, 225, 160},  // D9E1A0 yellow-green
+    {0.45, 255, 217, 102},  // FFD966 warm yellow
+    {0.68, 244, 177, 131},  // F4B183 light orange
+    {0.86, 237, 125, 49},   // ED7D31 orange
+    {1.00, 197, 90, 17},    // C55A11 deep orange
+};
+
+// Interpolate the ramp at position t in [0,1] (no gamma). The heatmap applies
+// gamma and the "never pressed" white separately; the frequency bars sample
+// this evenly so all ten ranks stay visually distinct.
+COLORREF HeatRampColor(double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    for (size_t i = 1; i < std::size(kHeatStops); ++i) {
+        if (t > kHeatStops[i].at) {
+            continue;
+        }
+        const HeatStop& lo = kHeatStops[i - 1];
+        const HeatStop& hi = kHeatStops[i];
+        const double span = hi.at - lo.at;
+        const double f = span > 0.0 ? (t - lo.at) / span : 0.0;
+        return RGB(static_cast<int>(lo.r + (hi.r - lo.r) * f),
+                   static_cast<int>(lo.g + (hi.g - lo.g) * f),
+                   static_cast<int>(lo.b + (hi.b - lo.b) * f));
+    }
+    const HeatStop& last = kHeatStops[std::size(kHeatStops) - 1];
+    return RGB(last.r, last.g, last.b);
+}
+
 // Untouched keys keep the light neutral colour so the board still reads as a
-// keyboard rather than a block of colour.
+// keyboard rather than a block of colour. Gamma keeps the long tail visible.
 COLORREF HeatColor(double ratio) {
     if (ratio <= 0.0) {
         return RGB(246, 246, 246);
     }
-    struct Stop {
-        double at;
-        int r, g, b;
-    };
-    static constexpr Stop kStops[] = {
-        {0.00, 169, 208, 142},  // A9D08E soft green
-        {0.22, 217, 225, 160},  // D9E1A0 yellow-green
-        {0.45, 255, 217, 102},  // FFD966 warm yellow
-        {0.68, 244, 177, 131},  // F4B183 light orange
-        {0.86, 237, 125, 49},   // ED7D31 orange
-        {1.00, 197, 90, 17},    // C55A11 deep orange
-    };
-    const double weight = std::pow(std::min(1.0, ratio), 0.45);
-    for (size_t i = 1; i < std::size(kStops); ++i) {
-        if (weight > kStops[i].at) {
-            continue;
-        }
-        const Stop& lo = kStops[i - 1];
-        const Stop& hi = kStops[i];
-        const double span = hi.at - lo.at;
-        const double t = span > 0.0 ? (weight - lo.at) / span : 0.0;
-        return RGB(static_cast<int>(lo.r + (hi.r - lo.r) * t),
-                   static_cast<int>(lo.g + (hi.g - lo.g) * t),
-                   static_cast<int>(lo.b + (hi.b - lo.b) * t));
-    }
-    return RGB(kStops[std::size(kStops) - 1].r, kStops[std::size(kStops) - 1].g,
-               kStops[std::size(kStops) - 1].b);
+    return HeatRampColor(std::pow(std::min(1.0, ratio), 0.45));
 }
 
 constexpr int kHeatKeyGap = 3;
@@ -954,6 +968,180 @@ void DrawKeyboardHeatmap(HDC dc, const RECT& area) {
     SelectObject(dc, oldFont);
 }
 
+// --- Key frequency ranking ------------------------------------------------
+
+struct FrequencyEntry {
+    uint64_t count;
+    BYTE vkey;
+    std::wstring name;
+};
+
+// Display names are built once from the same HeatKey tables the heatmap uses,
+// so the ranking and the heatmap can never disagree about what a key is called.
+// Numpad keys live in a reserved VK range and get an explicit prefix; the
+// left/right modifier pairs share one label on the heatmap but must be told
+// apart in a sorted list.
+std::vector<std::wstring> BuildKeyDisplayNames() {
+    std::vector<std::wstring> names(256);
+    for (int vkey = 0; vkey < 256; ++vkey) {
+        names[vkey] = clickshow::Format(L"VK 0x%02X", vkey);
+    }
+    auto assign = [&](const HeatKey& key) {
+        names[key.vkey] = HeatKeyLabel(key);
+    };
+    for (const HeatKey& key : kRowFunction) assign(key);
+    for (const HeatKey& key : kRowSys) assign(key);
+    for (const HeatKey& key : kClusterTop) assign(key);
+    for (const HeatKey& key : kClusterBottom) assign(key);
+    for (const HeatKey& key : kArrowKeys) assign(key);
+    for (const HeatRow& row : kHeatRows) {
+        for (int i = 0; i < row.count; ++i) assign(row.keys[i]);
+    }
+    for (const HeatRow& row : kNumpadRows) {
+        for (int i = 0; i < row.count; ++i) assign(row.keys[i]);
+    }
+
+    names[VK_SPACE] = L"空格";
+    names[VK_LSHIFT] = L"左Shift";
+    names[VK_RSHIFT] = L"右Shift";
+    names[VK_LCONTROL] = L"左Ctrl";
+    names[VK_RCONTROL] = L"右Ctrl";
+    names[VK_LMENU] = L"左Alt";
+    names[VK_RMENU] = L"右Alt";
+    names[VK_LWIN] = L"左Win";
+    names[VK_RWIN] = L"右Win";
+
+    auto numpad = [&](clickshow::PhysicalKey key, const wchar_t* label) {
+        names[static_cast<BYTE>(key)] = std::wstring(L"小键盘 ") + label;
+    };
+    numpad(clickshow::PhysicalKey::NumLock, L"Num");
+    numpad(clickshow::PhysicalKey::NumpadDivide, L"/");
+    numpad(clickshow::PhysicalKey::NumpadMultiply, L"*");
+    numpad(clickshow::PhysicalKey::NumpadSubtract, L"-");
+    numpad(clickshow::PhysicalKey::Numpad7, L"7");
+    numpad(clickshow::PhysicalKey::Numpad8, L"8");
+    numpad(clickshow::PhysicalKey::Numpad9, L"9");
+    numpad(clickshow::PhysicalKey::NumpadAdd, L"+");
+    numpad(clickshow::PhysicalKey::Numpad4, L"4");
+    numpad(clickshow::PhysicalKey::Numpad5, L"5");
+    numpad(clickshow::PhysicalKey::Numpad6, L"6");
+    numpad(clickshow::PhysicalKey::Numpad1, L"1");
+    numpad(clickshow::PhysicalKey::Numpad2, L"2");
+    numpad(clickshow::PhysicalKey::Numpad3, L"3");
+    numpad(clickshow::PhysicalKey::NumpadEnter, L"Enter");
+    numpad(clickshow::PhysicalKey::Numpad0, L"0");
+    numpad(clickshow::PhysicalKey::NumpadDecimal, L".");
+    return names;
+}
+
+const std::wstring& KeyDisplayName(BYTE vkey) {
+    static const std::vector<std::wstring> names = BuildKeyDisplayNames();
+    return names[vkey];
+}
+
+std::vector<FrequencyEntry> GetTopFrequencies(int limit) {
+    std::vector<FrequencyEntry> entries;
+    for (int vkey = 0; vkey < 256; ++vkey) {
+        const uint64_t count = g_keyCounts.Get(static_cast<BYTE>(vkey));
+        if (count > 0) {
+            entries.push_back({count, static_cast<BYTE>(vkey), KeyDisplayName(static_cast<BYTE>(vkey))});
+        }
+    }
+    // Descending by count; stable sort keeps ascending vkey order for ties,
+    // so the same data always produces the same list on every opening.
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const FrequencyEntry& left, const FrequencyEntry& right) {
+                         return left.count > right.count;
+                     });
+    if (static_cast<int>(entries.size()) > limit) {
+        entries.resize(limit);
+    }
+    return entries;
+}
+
+// Sample the shared ramp evenly across [0.12, 1.0]: rank 0 = deep orange,
+// rank 9 = soft green. Skipping the bottom of the ramp avoids the near-white
+// "never pressed" colour, and even spacing keeps adjacent ranks close in hue
+// instead of the gamma-compressed jumps the heatmap uses.
+HBRUSH FrequencyBarBrush(int rank) {
+    static HBRUSH brushes[10]{};
+    const int index = std::clamp(rank, 0, 9);
+    if (brushes[index] == nullptr) {
+        const double t = 1.0 - 0.88 * index / 9.0;
+        brushes[index] = CreateSolidBrush(HeatRampColor(t));
+    }
+    return brushes[index];
+}
+
+HBRUSH FrequencyTrackBrush() {
+    static HBRUSH brush = CreateSolidBrush(RGB(240, 240, 240));
+    return brush;
+}
+
+HFONT FrequencyFont(int pixelHeight) {
+    static HFONT fonts[13]{}; // 10..22 px
+    const int index = std::clamp(pixelHeight, 10, 22);
+    if (fonts[index - 10] == nullptr) {
+        fonts[index - 10] = CreateFontW(-index, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    }
+    return fonts[index - 10];
+}
+
+void DrawFrequencyChart(HDC dc, const RECT& area, const std::vector<FrequencyEntry>& entries) {
+    if (entries.empty()) {
+        RECT textArea = area;
+        DrawTextW(dc, L"暂无按键计数", -1, &textArea,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    const UINT dpi = clickshow::GetDpiForWindowSafe(g_keyFrequencyWindow);
+    const int nameWidth = MulDiv(96, static_cast<int>(dpi), 96);
+    const int valueWidth = MulDiv(60, static_cast<int>(dpi), 96);
+    const int gap = MulDiv(10, static_cast<int>(dpi), 96);
+    const int rows = static_cast<int>(entries.size());
+    const int rowHeight = (area.bottom - area.top) / rows;
+    const int barHeight = (std::min)(MulDiv(17, static_cast<int>(dpi), 96), rowHeight - gap);
+    const int barLeft = area.left + nameWidth + gap;
+    const int barRight = area.right - valueWidth - gap;
+    const int barWidth = barRight - barLeft;
+    const uint64_t maxCount = entries.front().count;
+
+    const int fontHeight = std::clamp(MulDiv(13, static_cast<int>(dpi), 96), 10, 22);
+    HFONT oldFont = static_cast<HFONT>(SelectObject(dc, FrequencyFont(fontHeight)));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(30, 30, 30));
+
+    for (int i = 0; i < rows; ++i) {
+        const FrequencyEntry& entry = entries[i];
+        const int top = area.top + i * rowHeight;
+        const int center = top + rowHeight / 2;
+        const int barTop = center - barHeight / 2;
+
+        RECT nameRect{area.left, top, area.left + nameWidth, top + rowHeight};
+        DrawTextW(dc, entry.name.c_str(), -1, &nameRect,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT track{barLeft, barTop, barRight, barTop + barHeight};
+        FillRect(dc, &track, FrequencyTrackBrush());
+        int fillWidth = maxCount > 0
+            ? static_cast<int>(static_cast<uint64_t>(barWidth) * entry.count / maxCount)
+            : 0;
+        fillWidth = (std::max)(fillWidth, 1);
+        RECT bar{barLeft, barTop, barLeft + fillWidth, barTop + barHeight};
+        FillRect(dc, &bar, FrequencyBarBrush(i));
+
+        const std::wstring value = std::to_wstring(entry.count);
+        RECT valueRect{barRight + gap, top, area.right, top + rowHeight};
+        DrawTextW(dc, value.c_str(), -1, &valueRect,
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    SelectObject(dc, oldFont);
+}
+
 // Refreshes every count label: the two totals plus one label per mouse button.
 // These controls live on the MAIN window now, so pass g_mainWindow. Called from
 // the main window's WM_INITDIALOG, the periodic refresh timer, and both reset
@@ -1013,6 +1201,9 @@ INT_PTR CALLBACK CountInfoDlgProc(HWND window, UINT message, WPARAM wParam, LPAR
     }
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_BTN_KEY_FREQUENCY:
+            ShowKeyFrequency();
+            return TRUE;
         case IDCLOSE:
         case IDCANCEL:
             ShowWindow(window, SW_HIDE);
@@ -1038,6 +1229,94 @@ void FocusStatsCloseButton(HWND window) {
     // DM_SETDEFID also keeps Enter from activating the destructive reset button.
     SendMessageW(window, DM_SETDEFID, IDCLOSE, 0);
     SetFocus(GetDlgItem(window, IDCLOSE));
+}
+
+INT_PTR CALLBACK KeyFrequencyDlgProc(HWND window, UINT message, WPARAM wParam, LPARAM) {
+    switch (message) {
+    case WM_INITDIALOG: {
+        g_keyFrequencyWindow = window;
+        CenterWindowOnNearestMonitor(window);
+        CheckDlgButton(window, IDC_RADIO_TOP5, BST_CHECKED);
+        return TRUE;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window, &ps);
+        RECT client{};
+        GetClientRect(window, &client);
+        const UINT dpi = clickshow::GetDpiForWindowSafe(window);
+        const int margin = MulDiv(12, static_cast<int>(dpi), 96);
+        // Start the chart just below the radio controls. Measuring their real
+        // bottom edge avoids a fixed DLU guess: the radio row's pixel height
+        // varies with font/DPI, and an undersized gap let the first bar sit
+        // under the radios (they paint on top as child windows).
+        int topGap = MulDiv(30, static_cast<int>(dpi), 96);
+        if (HWND radio = GetDlgItem(window, IDC_RADIO_TOP5); radio != nullptr) {
+            RECT radioRect{};
+            GetWindowRect(radio, &radioRect);
+            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&radioRect), 2);
+            const int radioBottom = static_cast<int>(radioRect.bottom - client.top)
+                                    + MulDiv(6, static_cast<int>(dpi), 96);
+            topGap = (std::max)(topGap, radioBottom);
+        }
+        const int bottomGap = MulDiv(12, static_cast<int>(dpi), 96);
+        RECT chart{client.left + margin, client.top + topGap,
+                   client.right - margin, client.bottom - bottomGap};
+        const std::vector<FrequencyEntry> entries = GetTopFrequencies(g_keyFrequencyLimit);
+        DrawFrequencyChart(dc, chart, entries);
+        EndPaint(window, &ps);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_RADIO_TOP5:
+            g_keyFrequencyLimit = 5;
+            CheckDlgButton(window, IDC_RADIO_TOP5, BST_CHECKED);
+            CheckDlgButton(window, IDC_RADIO_TOP10, BST_UNCHECKED);
+            // Erase the old chart first: names/values are drawn with a
+            // transparent background, so a 10->5 switch would otherwise
+            // leave the removed rows ghosted on the client area.
+            InvalidateRect(window, nullptr, TRUE);
+            return TRUE;
+        case IDC_RADIO_TOP10:
+            g_keyFrequencyLimit = 10;
+            CheckDlgButton(window, IDC_RADIO_TOP5, BST_UNCHECKED);
+            CheckDlgButton(window, IDC_RADIO_TOP10, BST_CHECKED);
+            InvalidateRect(window, nullptr, TRUE);
+            return TRUE;
+        case IDCANCEL:
+            ShowWindow(window, SW_HIDE);
+            return TRUE;
+        default:
+            break;
+        }
+        break;
+    case WM_CLOSE:
+        ShowWindow(window, SW_HIDE);
+        return TRUE;
+    case WM_DESTROY:
+        g_keyFrequencyWindow = nullptr;
+        return TRUE;
+    default:
+        break;
+    }
+    return FALSE;
+}
+
+void ShowKeyFrequency() {
+    // Counts are read in WM_PAINT, so an already-open window always redraws
+    // with the latest values; no timer or snapshot bookkeeping is needed.
+    if (g_keyFrequencyWindow != nullptr && IsWindow(g_keyFrequencyWindow)) {
+        ShowWindow(g_keyFrequencyWindow, SW_SHOW);
+        SetForegroundWindow(g_keyFrequencyWindow);
+        InvalidateRect(g_keyFrequencyWindow, nullptr, TRUE);
+        return;
+    }
+    g_keyFrequencyWindow = CreateDialogParamW(g_instance, MAKEINTRESOURCEW(IDD_KEY_FREQUENCY),
+                                              nullptr, KeyFrequencyDlgProc, 0);
+    if (g_keyFrequencyWindow != nullptr) {
+        ShowWindow(g_keyFrequencyWindow, SW_SHOW);
+    }
 }
 
 void ShowCountInfo() {

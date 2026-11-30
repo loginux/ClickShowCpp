@@ -13,70 +13,90 @@
 
 ---
 
-## 移除联网检查（2.00，按用户要求）
+## 2.06（调整）— 频率排名第十名颜色接近白色
 
-用户明确要求不需要联网。核查发现唯一的网络入口是 `FetchUpdate()` 的 WinHTTP 请求，
-由启动时的后台线程延迟 10 秒触发；托盘菜单「启动时检查更新」只是该线程的开关。
+用户实机反馈：点「前十」时第十名横条接近白色，感官差。
 
-处理：
+根因：`FrequencyBarBrush` 用 `HeatColor(1.0 - index/9.0)`，第十名 index=9 时 ratio=0，正好命中 2.05 为热力图保留的「从未按过 → `RGB(246,246,246)` 近白」分支。且 gamma 压缩让中段名次色差跳变不均。
 
-- 删除 `WinHTTP` 请求、后台线程、结果消息、托盘开关与 `enableUpdateCheck` 设置项；
-  构建脚本同步去掉 `winhttp.lib`。
-- 主窗口「反馈更新」改为「项目主页」，只在用户点击时打开浏览器，程序自身不联网。
-- `lastNotifiedVersion` 字段保留，兼容旧配置文件与 C# 版；不再参与任何逻辑。
+修复：
+- 把 6 段色标 `kHeatStops` 与插值抽成共享的 `HeatRampColor(t)`（无 gamma），`HeatColor()` 仍保留原来的 gamma + 0 次近白语义，热力图行为完全不变。
+- 排名条改为在色标 `[0.12, 1.0]` 上均匀取 10 档：第一名 `#C55A11` 深橙、第十名 `#C3D997` 浅绿，相邻名次色差均匀，避开近白色低端。
 
-图标：此前把 ICO 四帧改为无损 PNG，体积从 90,022 B 降到 5,582 B，但用户实测显示异常。
-已恢复 `build/clickshow_original.ico`；体积收益不足以抵显示正确性，此优化撤销。
-
-验收：`build/` 与 `build_direct/` 两套 EXE 的导入表均不含 `WINHTTP.dll` 或任何 `WinHttp*` API。
-
-## 代码审查发现（1.60 → 1.61 修复）
-
-对 `src/`、`res/`、`tests/` 与构建脚本做了一次全面审查。下列为**交叉验证确认**的问题，
-按严重级别排序；每条附触发条件与依据。带「取舍」标记的是设计决策，本次不改。
-用户确认：修复第 1~3 条（高/功能性缺陷），其余取舍项与低优先级项保留记录、本次不动。
-
-**高 — 数据丢失风险（✅ 已在 1.61 修复）**
-
-1. `KeyCountStore::Load()`（`counts.cpp:228-231`）：文件存在但读失败时直接 `return`，
-   不置 `loadFailed_`。对比 `CountStore::Load()`（`counts.cpp:64-79`）会检查 `exists()`
-   并在读失败时置位。后果：文件被占用/权限变更/超大时，10 分钟定时保存会用全 0
-   覆盖原文件，历史键盘计数永久丢失。
-2. `CountStore::Save()`（`counts.cpp:89-90`）与 `SettingsStore::Save()`（`settings.cpp:135-136`）：
-   INI 兜底置 `pending=1` 后，若后续 `SaveJson()` 成功，未清除该标记。下次启动
-   `Load()` 命中 pending，读回旧 INI 快照覆盖较新的 JSON，丢失两次保存之间的计数/设置。
-
-**中 — 功能性缺陷（✅ 已在 1.61 修复第 3 条）**
-
-3. `IDC_BTN_DEFAULT`（`main.cpp:1146-1161`）：重置"默认值"时漏掉
-   `enableClickCircle`、`enableHoverDot`、`enableClickCount` 三个开关，与
-   `Settings::Defaults()` 不一致；同时却重置了相邻的 `enableKeyboardCount`，行为矛盾。
-4. `Parser::ParseNumber()`（`json.cpp:252-283`）：只判断 `position_ != start` 即接受为
-   数字，未校验负号/小数点/指数后至少一位数字。`-`、`1.`、`1e` 会被当作合法数字，
-   使损坏配置绕过"解析错误→默认值+弹窗"的恢复路径，被静默改写。
-5. `settings.cpp:183,186`：`std::lround(value->AsDouble(...))` 未限制输入范围，
-   配置写入极大数时 `lround` 结果超出 `long` 范围为未定义行为（Windows 上 `long` 32 位）。
-6. 【取舍】合成回放过滤（`input.cpp:330-343`）对全部 5 键生效，而 1.52 的问题只针对
-   右键 WGestures 回放。合法注入的 ≤20Hz 连点可能被误过滤。是否收窄到右键需定口径。
-7. 【取舍】`keyDown_`（`input.cpp:404-411`）无运行期恢复：锁屏/UAC/热插拔导致丢失
-   `WM_KEYUP` 后，该键会卡住并漏掉下一次按下。需要决定在 `WM_KILLFOCUS`/`WM_ACTIVATEAPP`
-   时清空，还是维持现状。
-8. 【取舍】`KeyCountStore` 无 INI 兜底（与 `CountStore` 及 §6.2 描述不一致）：写失败
-   即丢本次会话键盘计数。是否补齐兜底链路需定口径。
-
-**低 — 资源/边界**
-
-9. 主窗口大/小图标（`main.cpp:1081-1092`）：`LoadImageW` 未用 `LR_SHARED`，且从未
-   `DestroyIcon`，每进程泄漏 2 个 USER 句柄（有界，退出回收）。
-10. 退出时 `StopUpdateCheck()`（`main.cpp:452-463`）：`SetEvent` 无法中断已在进行中的
-    WinHTTP 请求，四个独立 3 秒超时最坏累计约 12 秒，与"不卡退出"的意图不符。
-11. INI 计数解析（`counts.cpp:163`）：`_wcstoui64` 对畸形数值无校验，可写入 `ULLONG_MAX`。
-
-**已排除（误报）**：`Format()`（`util.cpp:160-169`）在 `_TRUNCATE` 下截断返回 `-1`，
-随后 `written < 0` 提前返回，不会用超长长度构造 `wstring`，无越界读。
+验证：`/W4` 构建通过、`ctest` 1/1。
 
 ---
 
+## 2.06（修复）— 频率排名第一根横条与 radio 重叠
+
+用户实机截图：点「前十」时第一根横条显示异常。
+
+根因：radio 在 RC 里 y=8…22 DLU，而图表起点是硬编码 `topGap=38px`。DLU→像素换算随字体/DPI 变化，9pt 下 radio 底边约 44px，超过 38px；radio 是子窗口、绘制在父窗口柱状图之上，于是第一根条被压住。
+
+修复：
+- radio 行从 y=8 上移到 y=4，标签同步上移。
+- 图表起点不再写死，改为用 `GetWindowRect` + `MapWindowPoints` 测 radio 的实际底边再加 6px 间距；任何 DPI/字体下都不会再重叠。
+
+验证：`/W4` 构建通过、`ctest` 1/1。
+
+---
+
+## 2.06（调整）— 去掉频率弹框的关闭按钮
+
+用户实机截图发现「按键使用频率」弹框顶部「关闭」按钮与标题栏 X 重复，去掉更简洁。
+
+- 从 `IDD_KEY_FREQUENCY` 模板删除 `IDCLOSE` 按钮；关闭改用标题栏 X（`WM_CLOSE`）或 Esc（`WM_COMMAND/IDCANCEL`），两条路径都保留。
+- `ShowKeyFrequency()` 不再调用 `FocusStatsCloseButton()`（该函数依赖 IDCLOSE）；无默认按钮后按 Enter 无动作，避免误触。
+- 顶部空出的位置留给排名 radio，绘制区 `topGap` 不变。
+
+---
+
+## 2.06（调整）— 频率弹框尺寸对齐计数信息弹框
+
+- 计数信息弹框顶部「使用频率」按钮由 76×17 改为 60×17，与「关闭」按钮同尺寸，x 调整到 648 保持间距。
+- 「按键使用频率」弹框高度由 280 改为 200 DLU，与「计数信息」一致。图表绘制按 client 区域自适应行高，前十模式下横条相应变细但不会被截断。
+
+---
+
+## 2.06（修复）— 频率排名切换前五/前十重影
+
+用户实机测试发现切换排名范围时视图显示异常。
+
+根因：radio 切换与重新打开弹框时调用 `InvalidateRect(..., FALSE)`，第三个参数为不擦除背景。柱状图的键名与次数用 `SetBkMode(TRANSPARENT)` 绘制，不擦背景就从「前十」切回「前五」时，被移除的 6–10 行文字与条形会残留在客户区，形成重影。
+
+修复：
+- 两处 radio 切换与 `ShowKeyFrequency` 重新激活统一改为 `InvalidateRect(..., TRUE)`，先擦除再重绘。
+- 切换时显式 `CheckDlgButton` 同步两个 radio 的选中态，避免依赖自动 radio 组状态。
+
+验证：`/W4` 构建通过、`ctest` 1/1。
+
+---
+
+## 2.06 — 计数信息页新增按键使用频率排名
+
+### 需求
+
+在「计数信息」弹窗增加一个入口，点击后弹框展示按键使用频率排名，可选前五或前十，以横条柱状图呈现。
+
+### 设计取舍
+
+- **复用热力图的按键表和配色**：`BuildKeyDisplayNames()` 从 `kRowFunction`/`kHeatRows`/`kNumpadRows` 等同一批 `HeatKey` 表构建名称，排名列表与热力图对同一个键的叫法不会分叉。热力图上左右 Shift/Ctrl/Alt/Win 共用一个标签，在排序列表里必须区分，单独覆盖为「左/右」前缀；数字键盘用 `0xE0–0xF0` 保留存储 ID，统一加「小键盘」前缀。未在表内的键码回退为 `VK 0xXX`，不做猜测。
+- **横条长度线性归一化**：长度 = `count / maxCount × 可用宽度`，不使用 `HeatColor` 的 gamma 压缩。gamma 压缩适合给热力图长尾提亮，但用在柱状图上会让第二名看起来接近满格，破坏排序的直观性。颜色仅作名次标识，色阶方向与 2.05 起的热力图一致（末名次浅绿 → 第一名深橙）。
+- **并列按 vkey 稳定排序**：`std::stable_sort` 只按次数降序，遍历 `vkey` 时天然升序，因此次数相同的键每次打开顺序一致，不会跳动。
+- **不做定时刷新**：计数在主窗口按下边沿更新，排名弹窗在 `WM_PAINT` 时读 `g_keyCounts`，重新激活（`ShowKeyFrequency` 会 `InvalidateRect`）或切换前五/前十都会取到最新值。加定时器会让弹窗空闲时每秒重绘，收益不足以抵消复杂度。
+- **入口放在计数信息弹窗**：顶部按钮行现有「关闭」在 x=714，新按钮放在 x=630，不挤占热力图绘制区（`WM_PAINT` 的 `topGap` 保持不变）。
+- **默认按钮仍为「关闭」**：沿用 `FocusStatsCloseButton()`，避免回车误触；该弹窗无破坏性操作，但保持与统计类弹窗一致的行为。
+
+### 兼容性与约束
+
+- 只读取 `KeyCountStore`，不改变 `ClickShow.keycounts` 的字节格式，与原版 C# 的兼容不受影响。
+- 单线程：排名弹窗与主窗口同属 UI 线程，`g_keyFrequencyWindow`/`g_keyFrequencyLimit` 无需加锁。
+
+### 验证
+
+- CMake + Ninja（MSVC 19.44）`/W4` 构建通过，无告警；`build.cmd` 等价的 `cl + rc` 直编路径同样通过。
+- `ctest` 1/1 通过（配置兼容性测试未受影响）。
+- 两套 exe 的 `FileVersion` / `ProductVersion` 的最终合并版本为 2.06.0.0。
 ## 2.05 — 热力图换柔和热力配色、按键 UP 丢失自愈
 
 ### 1. 键盘热力图改为绿→黄→橙
@@ -174,6 +194,71 @@ const bool wasVisible = visible_ && IsWindowVisible(window_) != FALSE;
 脚本：`build/verify_hover_recover.py`（临时隐藏 `ClickShowHoverWindow`，再移动鼠标观察）。
 
 ---
+
+## 移除联网检查（2.00，按用户要求）
+
+用户明确要求不需要联网。核查发现唯一的网络入口是 `FetchUpdate()` 的 WinHTTP 请求，
+由启动时的后台线程延迟 10 秒触发；托盘菜单「启动时检查更新」只是该线程的开关。
+
+处理：
+
+- 删除 `WinHTTP` 请求、后台线程、结果消息、托盘开关与 `enableUpdateCheck` 设置项；
+  构建脚本同步去掉 `winhttp.lib`。
+- 主窗口「反馈更新」改为「项目主页」，只在用户点击时打开浏览器，程序自身不联网。
+- `lastNotifiedVersion` 字段保留，兼容旧配置文件与 C# 版；不再参与任何逻辑。
+
+图标：此前把 ICO 四帧改为无损 PNG，体积从 90,022 B 降到 5,582 B，但用户实测显示异常。
+已恢复 `build/clickshow_original.ico`；体积收益不足以抵显示正确性，此优化撤销。
+
+验收：`build/` 与 `build_direct/` 两套 EXE 的导入表均不含 `WINHTTP.dll` 或任何 `WinHttp*` API。
+
+## 代码审查发现（1.60 → 1.61 修复）
+
+对 `src/`、`res/`、`tests/` 与构建脚本做了一次全面审查。下列为**交叉验证确认**的问题，
+按严重级别排序；每条附触发条件与依据。带「取舍」标记的是设计决策，本次不改。
+用户确认：修复第 1~3 条（高/功能性缺陷），其余取舍项与低优先级项保留记录、本次不动。
+
+**高 — 数据丢失风险（✅ 已在 1.61 修复）**
+
+1. `KeyCountStore::Load()`（`counts.cpp:228-231`）：文件存在但读失败时直接 `return`，
+   不置 `loadFailed_`。对比 `CountStore::Load()`（`counts.cpp:64-79`）会检查 `exists()`
+   并在读失败时置位。后果：文件被占用/权限变更/超大时，10 分钟定时保存会用全 0
+   覆盖原文件，历史键盘计数永久丢失。
+2. `CountStore::Save()`（`counts.cpp:89-90`）与 `SettingsStore::Save()`（`settings.cpp:135-136`）：
+   INI 兜底置 `pending=1` 后，若后续 `SaveJson()` 成功，未清除该标记。下次启动
+   `Load()` 命中 pending，读回旧 INI 快照覆盖较新的 JSON，丢失两次保存之间的计数/设置。
+
+**中 — 功能性缺陷（✅ 已在 1.61 修复第 3 条）**
+
+3. `IDC_BTN_DEFAULT`（`main.cpp:1146-1161`）：重置"默认值"时漏掉
+   `enableClickCircle`、`enableHoverDot`、`enableClickCount` 三个开关，与
+   `Settings::Defaults()` 不一致；同时却重置了相邻的 `enableKeyboardCount`，行为矛盾。
+4. `Parser::ParseNumber()`（`json.cpp:252-283`）：只判断 `position_ != start` 即接受为
+   数字，未校验负号/小数点/指数后至少一位数字。`-`、`1.`、`1e` 会被当作合法数字，
+   使损坏配置绕过"解析错误→默认值+弹窗"的恢复路径，被静默改写。
+5. `settings.cpp:183,186`：`std::lround(value->AsDouble(...))` 未限制输入范围，
+   配置写入极大数时 `lround` 结果超出 `long` 范围为未定义行为（Windows 上 `long` 32 位）。
+6. 【取舍】合成回放过滤（`input.cpp:330-343`）对全部 5 键生效，而 1.52 的问题只针对
+   右键 WGestures 回放。合法注入的 ≤20Hz 连点可能被误过滤。是否收窄到右键需定口径。
+7. 【取舍】`keyDown_`（`input.cpp:404-411`）无运行期恢复：锁屏/UAC/热插拔导致丢失
+   `WM_KEYUP` 后，该键会卡住并漏掉下一次按下。需要决定在 `WM_KILLFOCUS`/`WM_ACTIVATEAPP`
+   时清空，还是维持现状。
+8. 【取舍】`KeyCountStore` 无 INI 兜底（与 `CountStore` 及 §6.2 描述不一致）：写失败
+   即丢本次会话键盘计数。是否补齐兜底链路需定口径。
+
+**低 — 资源/边界**
+
+9. 主窗口大/小图标（`main.cpp:1081-1092`）：`LoadImageW` 未用 `LR_SHARED`，且从未
+   `DestroyIcon`，每进程泄漏 2 个 USER 句柄（有界，退出回收）。
+10. 退出时 `StopUpdateCheck()`（`main.cpp:452-463`）：`SetEvent` 无法中断已在进行中的
+    WinHTTP 请求，四个独立 3 秒超时最坏累计约 12 秒，与"不卡退出"的意图不符。
+11. INI 计数解析（`counts.cpp:163`）：`_wcstoui64` 对畸形数值无校验，可写入 `ULLONG_MAX`。
+
+**已排除（误报）**：`Format()`（`util.cpp:160-169`）在 `_TRUNCATE` 下截断返回 `-1`，
+随后 `written < 0` 提前返回，不会用超长长度构造 `wstring`，无越界读。
+
+---
+
 
 ## 2.03 — 补回重置入口、计数校验与远程接管自愈
 
