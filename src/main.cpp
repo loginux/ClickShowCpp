@@ -1590,6 +1590,11 @@ INT_PTR CALLBACK MainDlgProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 
     case WM_QUERYENDSESSION:
         g_shuttingDown = true;
+        // A DialogProc's BOOL return value only says "I handled this message";
+        // the actual answer to WM_QUERYENDSESSION lives in DWLP_MSGRESULT.
+        // Returning TRUE alone leaves the result at 0, so Windows treats this
+        // window as vetoing shutdown (Winsrv event 10001).
+        SetWindowLongPtr(window, DWLP_MSGRESULT, TRUE);
         return TRUE;
 
     case WM_ENDSESSION:

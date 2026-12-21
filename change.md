@@ -96,7 +96,37 @@
 
 - CMake + Ninja（MSVC 19.44）`/W4` 构建通过，无告警；`build.cmd` 等价的 `cl + rc` 直编路径同样通过。
 - `ctest` 1/1 通过（配置兼容性测试未受影响）。
-- 两套 exe 的 `FileVersion` / `ProductVersion` 的最终合并版本为 2.06.0.0。
+- 两套 exe 的 `FileVersion` / `ProductVersion` 的版本为 2.06.0.0（本次合并后统一升为 2.07.0.0）。
+
+---
+
+## 2.07 — 修复阻止系统关机
+
+用户反馈程序「貌似阻碍了关机」。只读排查证据：
+
+- 事件日志里有 6 条 `Microsoft-Windows-Winsrv` 事件 10001，明确指出 ClickShow 拒绝了关机。
+- 运行中进程的主窗口对 `WM_QUERYENDSESSION` 返回 0，同进程另外 8 个窗口返回 TRUE。
+- 主线程 `WM_NULL` 探测全部 0.1 ms 内响应，排除「主线程卡死」这一类原因。
+
+根因是 DialogProc 的返回值语义用错了：`WM_QUERYENDSESSION` 的**答案**取自
+`DWLP_MSGRESULT`，而 `return TRUE` 只表示「这条消息我处理过了」。原代码只写了
+`return TRUE`，没有设置 `DWLP_MSGRESULT`，系统读到的结果仍是默认的 0，于是判定为否决关机。
+
+修复（唯一改动）：
+
+```cpp
+case WM_QUERYENDSESSION:
+    g_shuttingDown = true;
+    SetWindowLongPtr(window, DWLP_MSGRESULT, TRUE);
+    return TRUE;
+```
+
+`WM_ENDSESSION` 分支保持不变：`g_shuttingDown` 已在查询阶段置位，保存失败弹窗会跳过，
+关机时照常落盘设置和计数。`WM_QUERYENDSESSION` 只在主窗口处理，其它窗口（Raw Input 隐藏窗口、
+浮标等）走 `DefWindowProcW`，本身就返回 TRUE。
+
+---
+
 ## 2.05 — 热力图换柔和热力配色、按键 UP 丢失自愈
 
 ### 1. 键盘热力图改为绿→黄→橙
